@@ -8,6 +8,7 @@ it has no network at all.
 
 from __future__ import annotations
 
+import errno
 import logging
 import os
 import shutil
@@ -20,12 +21,19 @@ import numpy as np
 from . import analyze, audio
 from .config import Settings, available_cpus
 from .jobs import STEMS, JobGone, JobStore, write_json
+from .safelog import where
 from .separate import Engines
 
 log = logging.getLogger("worker")
 
 _SPLIT_START, _SPLIT_END = 0.03, 0.90  # share of the progress bar spent splitting
 _BINS = 800
+# Peak temporary space per audio frame while splitting: the mix, four raw stems
+# and the files made from them.
+_BYTES_PER_FRAME = 44
+_DISK_FULL = 16 * 1024 * 1024
+_NO_ROOM = ("The server ran out of temporary space. Delete tracks you've downloaded, "
+            "then try again.")
 
 
 class Shutdown(Exception):
@@ -34,6 +42,10 @@ class Shutdown(Exception):
 
 class Cancelled(Exception):
     """An "improve" was called off; the quick stems stay."""
+
+
+class OutOfRoom(Exception):
+    """There isn't enough temporary space for this track."""
 
 
 class Worker:
@@ -49,22 +61,43 @@ class Worker:
         self.store.beat()
         self.store.recover_interrupted()
         log.info("ready threads=%d", self.threads)
-        next_sweep = 0.0
         while not self.stopping:
             self.store.beat()
-            if time.monotonic() >= next_sweep:
-                for job_id in self.store.sweep(self.settings.retention_hours * 3600):
-                    log.info("expired job=%s", job_id)
-                next_sweep = time.monotonic() + 300
-            if not self.run_once():
+            try:
+                busy = self.run_once()
+            except Exception as exc:  # a traceback could quote a track's name
+                log.error("worker loop: %s", where(exc))
+                busy = False
+            if not busy and not self.stopping:
                 time.sleep(idle_seconds)
 
     def run_once(self) -> bool:
+        self._screen_waiting()
         queue = self.store.queue()
-        if not queue:
+        if not queue or self._waiting_for_room():
             return False
         self.process(queue[0])
         return True
+
+    def _waiting_for_room(self) -> bool:
+        """Hold the queue while space is short and there is something to delete."""
+        if self.store.free_bytes() >= self.settings.min_free_mb * 1024 * 1024:
+            return False
+        return self.store.has_finished_tracks()
+
+    def _screen_waiting(self) -> None:
+        """Turn away bad uploads as they arrive, not when their turn comes."""
+        for job in self.store.queue():
+            if job["quality"] or job.get("screened"):
+                continue
+            try:
+                info = audio.probe(self.store.path(job["id"]) / job["input"])
+                self.store.update(job["id"], screened=True,
+                                  title=_display_name(info["tags"], job["name"]))
+            except audio.AudioError as exc:
+                self._reject(job["id"], str(exc))
+            except JobGone:
+                pass
 
     def process(self, job: dict) -> None:
         job_id, quality = job["id"], job["requested"]
@@ -101,14 +134,31 @@ class Worker:
         except Cancelled:
             self.store.keep_quick(job_id)
             log.info("improve cancelled job=%s", job_id)
+        except OutOfRoom:
+            self._fail(job_id, _NO_ROOM)
         except audio.AudioError as exc:
-            self._fail(job_id, str(exc))
+            if self.store.free_bytes() < _DISK_FULL:  # ffmpeg had nowhere to write
+                self._fail(job_id, _NO_ROOM)
+            else:
+                self._reject(job_id, str(exc))
         except MemoryError:
             self._fail(job_id, "The machine ran out of memory while splitting this track.")
-        except Exception:
-            if self.store.exists(job_id):
-                log.exception("failed job=%s", job_id)
+        except Exception as exc:
+            if not self.store.exists(job_id):
+                return
+            full = self.store.free_bytes() < _DISK_FULL
+            if full or getattr(exc, "errno", None) == errno.ENOSPC:
+                self._fail(job_id, _NO_ROOM)
+            else:
+                log.error("failed job=%s error=%s", job_id, where(exc))
                 self._fail(job_id, "Splitting failed. The server log has the details.")
+
+    def _reject(self, job_id: str, message: str) -> None:
+        """The upload itself is no good: say why, and delete it straight away."""
+        job = self.store.get(job_id)
+        if job is not None:
+            (self.store.path(job_id) / job["input"]).unlink(missing_ok=True)
+            self._fail(job_id, message)
 
     def _fail(self, job_id: str, message: str) -> None:
         log.warning("failed job=%s reason=%r", job_id, message)
@@ -127,6 +177,7 @@ class Worker:
             raise JobGone(job_id)
         if self.store.cancel_requested(job_id):
             raise Cancelled
+        self._screen_waiting()
 
     def _split(self, job: dict, work: Path) -> dict:
         job_id = job["id"]
@@ -136,6 +187,8 @@ class Worker:
         info = audio.probe(source)
         self.store.update(job_id, title=_display_name(info["tags"], job["name"]))
         frames = audio.decode(source, work / "mix.f32", self.settings.max_duration_min * 60)
+        if self.store.free_bytes() < frames * _BYTES_PER_FRAME:
+            raise OutOfRoom
         mix = audio.open_raw(work / "mix.f32", "r+")
         _sanitise(mix)
         self._checkpoint(job_id)
@@ -161,7 +214,8 @@ class Worker:
 
     def _run_engine(self, job_id: str, engine, mix: np.ndarray, work: Path) -> float:
         """Stream the engine's output into raw files; return the loudest sample."""
-        files = {name: open(work / f"{name}.f32", "wb") for name in STEMS}
+        raw = [name for name in STEMS if name != "instrumental"]
+        files = {name: open(work / f"{name}.f32", "wb") for name in raw}
         peak = 0.0
         started = time.monotonic()
         last_report = 0.0
@@ -174,7 +228,8 @@ class Worker:
             for name, block in blocks.items():
                 block = np.ascontiguousarray(block, dtype=np.float32)
                 peak = max(peak, float(np.abs(block).max(initial=0.0)))
-                files[name].write(block.tobytes())
+                if name in files:
+                    files[name].write(block.tobytes())
 
         def progress(fraction: float) -> None:
             nonlocal last_report
@@ -207,19 +262,26 @@ class Worker:
         stems_dir.mkdir()
         preview_dir.mkdir()
         peaks = {"input": _waveform(mix, gain)}
-        for index, name in enumerate(STEMS):
-            samples = audio.open_raw(work / f"{name}.f32")
+        analysis = {k: job.get(k) for k in ("bpm", "key", "camelot")}
+        if not any(analysis.values()):
+            analysis = self._analyze(mix, work)
+
+        # Vocals go last: the instrumental is made from them.
+        order = ("drums", "bass", "other", "instrumental", "vocals")
+        for index, name in enumerate(order):
+            path = work / f"{name}.f32"
+            if name == "instrumental":
+                _subtract(mix, audio.open_raw(work / "vocals.f32"), path)
+            samples = audio.open_raw(path)
             audio.write_master(samples, stems_dir / f"{name}.flac", gain=gain, tags=tags,
                                cover_from=cover)
             audio.write_preview(samples, preview_dir / f"{name}.mp3", gain=gain)
             peaks[name] = _waveform(samples, gain)
+            del samples
+            path.unlink()
             self._checkpoint(job_id)
-            done = (index + 1) / len(STEMS)
+            done = (index + 1) / len(order)
             self.store.update(job_id, progress=round(_SPLIT_END + done * 0.08, 4))
-
-        analysis = {k: job.get(k) for k in ("bpm", "key", "camelot")}
-        if not any(analysis.values()):
-            analysis = self._analyze(mix, work)
 
         # Swap the new files in. On an "improve" run the quick stems stay
         # playable until this moment.
@@ -240,11 +302,18 @@ class Worker:
             harmonic = analyze.to_mono(audio.open_raw(work / "bass.f32"))
             harmonic += analyze.to_mono(audio.open_raw(work / "other.f32"))
             found = analyze.key(harmonic)
-        except Exception:  # a failed estimate must not fail the split
-            log.exception("tempo or key estimate failed")
+        except Exception as exc:  # a failed estimate must not fail the split
+            log.error("tempo or key estimate failed: %s", where(exc))
             return {"bpm": None, "key": None, "camelot": None}
         name, code = found if found else (None, None)
         return {"bpm": bpm, "key": name, "camelot": code}
+
+
+def _subtract(mix: np.ndarray, vocals: np.ndarray, destination: Path, block: int = 1 << 18):
+    with open(destination, "wb") as handle:
+        for start in range(0, len(vocals), block):
+            part = mix[start : start + block] - vocals[start : start + block]
+            handle.write(np.ascontiguousarray(part, dtype=np.float32).tobytes())
 
 
 def _display_name(tags: dict, filename: str) -> str:

@@ -54,8 +54,8 @@ class Settings:
     max_upload_mb: int = 300
     max_duration_min: int = 15
     max_queue: int = 30
-    retention_hours: int = 72
-    min_free_mb: int = 2048
+    idle_minutes: int = 30  # wipe a page's tracks after this long without it
+    min_free_mb: int = 768  # temporary space to keep free for splitting
     threads: int = 0  # 0 = use every CPU the container is allowed
 
     @classmethod
@@ -72,8 +72,8 @@ class Settings:
             max_upload_mb=_int("MAX_UPLOAD_MB", 300, 1),
             max_duration_min=_int("MAX_DURATION_MIN", 15, 1),
             max_queue=_int("MAX_QUEUE", 30, 1),
-            retention_hours=_int("RETENTION_HOURS", 72, 1),
-            min_free_mb=_int("MIN_FREE_MB", 2048),
+            idle_minutes=_int("IDLE_MINUTES", 30, 1),
+            min_free_mb=_int("MIN_FREE_MB", 768),
             threads=_int("THREADS", 0),
         )
 

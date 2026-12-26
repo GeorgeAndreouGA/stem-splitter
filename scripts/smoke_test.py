@@ -4,8 +4,8 @@
     python3 scripts/smoke_test.py http://127.0.0.1:8080 [password]
 
 Include BASE_PATH in the address if you set one. Uploads a short generated
-clip, splits it quickly and then at best quality, downloads the results and
-deletes it again.
+clip, splits it quickly and then at best quality, downloads the results, then
+leaves the way a browser does and checks that the server kept nothing.
 """
 
 import http.cookiejar
@@ -13,6 +13,7 @@ import io
 import json
 import math
 import random
+import secrets
 import struct
 import sys
 import time
@@ -21,7 +22,9 @@ import urllib.request
 import wave
 import zipfile
 
-HEADERS = {"X-Requested-With": "stem-splitter"}
+VISIT = secrets.token_hex(16)  # stands in for the browser page
+HEADERS = {"X-Requested-With": "stem-splitter", "X-Visit": VISIT}
+NAME = "Smoke%20Test%20Artist%20-%20Private%20Name.wav"
 
 
 def clip(seconds=10, rate=44100):
@@ -69,7 +72,9 @@ def main(base, password=""):
         call("api/login", json.dumps({"password": password}).encode())
         print("password: required and accepted")
 
-    job = json.loads(call("api/jobs?filename=smoke.wav&quality=quick", clip()))["job"]
+    call("api/jobs", b"x", headers={**HEADERS, "X-File-Name": "video.mp4"}, expect=(415,))
+    named = {**HEADERS, "X-File-Name": NAME}
+    job = json.loads(call("api/jobs?quality=quick", clip(), headers=named))["job"]
 
     def wait(label):
         started = time.monotonic()
@@ -94,7 +99,9 @@ def main(base, password=""):
     if archive.testzip() is not None or len(archive.namelist()) != 5:
         sys.exit("FAIL zip")
     print("zip:", ", ".join(archive.namelist()))
-    call(f"api/jobs/{job['id']}", method="DELETE")
+    call("api/goodbye", VISIT.encode())
+    call(f"api/jobs/{job['id']}", expect=(404,))
+    print("after leaving the page: gone")
     print("PASS")
 
 

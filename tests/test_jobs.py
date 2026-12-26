@@ -30,11 +30,32 @@ def test_saving_a_deleted_job_reports_it_gone(store):
     assert store.all() == []
 
 
-def test_sweep_removes_old_finished_jobs_but_never_waiting_ones(store):
+def seen(store, visit, ago, now):
+    """Pretend the page was last heard from this many seconds ago."""
+    os.utime(store.data_dir / "visits" / visit, (now - ago, now - ago))
+
+
+@pytest.mark.parametrize("silent_for, status, finished_ago, wiped", [
+    (100, "done", 100, True),       # the browser is gone and the work is long done
+    (10, "done", 100, False),       # the page is still there
+    (100, "done", 10, False),       # it finished while the phone was locked
+    (100, "failed", 100, True),
+    (100, "queued", None, False),   # still working
+    (100, "processing", None, False),
+    (30_000, "queued", None, True),  # hours of silence: stop working for nobody
+])
+def test_a_page_that_vanishes_has_its_tracks_wiped(store, silent_for, status, finished_ago,
+                                                   wiped):
     now = time.time()
-    old = queued_job(store, status="done", finished_at=now - 100)
-    fresh = queued_job(store, status="done", finished_at=now - 10)
-    waiting = queued_job(store, queued_at=now - 10_000)
+    job = queued_job(store, status=status,
+                     finished_at=None if finished_ago is None else now - finished_ago)
+    seen(store, job["visit"], silent_for, now)
+    assert (store.sweep(idle_seconds=50, now=now) == [job["id"]]) is wiped
+    assert (store.get(job["id"]) is None) is wiped
+
+
+def test_sweep_clears_leftovers(store):
+    now = time.time()
     abandoned = store.root / ".staging-leftover"
     abandoned.mkdir()
     os.utime(abandoned, (now - 90_000, now - 90_000))
@@ -43,10 +64,17 @@ def test_sweep_removes_old_finished_jobs_but_never_waiting_ones(store):
     stale_export.write_bytes(b"x")
     os.utime(stale_export, (now - 7200, now - 7200))
 
-    assert store.sweep(retention_seconds=50, now=now) == [old["id"]]
-    assert {j["id"] for j in store.all()} == {fresh["id"], waiting["id"]}
+    store.sweep(idle_seconds=50, now=now)
     assert not abandoned.exists()
     assert not stale_export.exists()
+
+
+def test_tracks_of_a_silent_page_wait_behind_the_others(store):
+    now = time.time()
+    gone_quiet = queued_job(store, queued_at=1, visit="b" * 32)
+    seen(store, "b" * 32, 600, now)
+    present = queued_job(store, queued_at=2)
+    assert [j["id"] for j in store.queue()] == [present["id"], gone_quiet["id"]]
 
 
 def test_interrupted_jobs_are_requeued_once_then_failed(store):

@@ -91,16 +91,14 @@ def test_clipping_is_avoided_with_one_gain_for_all_stems(client, store, worker, 
     assert samples(stems / "vocals.flac").max() == pytest.approx(0.8 * 0.999 / 1.2, rel=1e-3)
 
 
-def test_unreadable_file_fails_with_a_plain_message_and_can_be_retried(client, worker):
+def test_unreadable_file_fails_with_a_plain_message_and_is_deleted(client, store, worker):
     job_id = upload(client, b"definitely not audio" * 100, "broken.mp3").json()["job"]["id"]
     worker.run_once()
     job = client.get(f"/api/jobs/{job_id}").json()
     assert job["status"] == "failed"
     assert "audio" in job["error"]
-    assert job["can_retry"]
-    again = client.post(f"/api/jobs/{job_id}/retry",
-                        headers={"X-Requested-With": "stem-splitter"})
-    assert again.json()["status"] == "queued"
+    assert not job["can_retry"]
+    assert not (store.path(job_id) / "input.mp3").exists()
 
 
 def test_playlist_cannot_make_ffmpeg_read_local_files(client, store, worker, tmp_path):

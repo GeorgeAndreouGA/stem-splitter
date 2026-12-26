@@ -18,10 +18,11 @@ import numpy as np
 SAMPLE_RATE = 44100
 CHANNELS = 2
 
+# Music only. The list of containers ffmpeg may open matches it ("mov" is m4a).
 UPLOAD_EXTENSIONS = (
-    ".mp3", ".wav", ".flac", ".aif", ".aiff", ".m4a", ".mp4", ".aac", ".ogg", ".opus", ".webm",
+    ".mp3", ".wav", ".flac", ".aif", ".aiff", ".m4a", ".aac", ".ogg", ".opus",
 )
-_DEMUXERS = "mp3,wav,flac,ogg,mov,aiff,aac,matroska,w64"
+_DEMUXERS = "mp3,wav,flac,ogg,mov,aiff,aac"
 _UNTRUSTED = ["-protocol_whitelist", "file,pipe", "-format_whitelist", _DEMUXERS]
 _TAGS = ("title", "artist", "album", "album_artist", "genre", "date", "composer", "track", "bpm")
 _COVER_CODECS = ("mjpeg", "png")
@@ -49,10 +50,11 @@ def _run(command: Sequence[str], timeout: float) -> subprocess.CompletedProcess:
 
 
 def probe(path: Path) -> dict:
-    """Read tags and check that there is an audio stream at all."""
+    """Read tags and check that this is music: it has sound and no video."""
     command = [
         "ffprobe", "-v", "error", *_UNTRUSTED,
-        "-show_entries", "format_tags:stream=codec_type,codec_name:stream_tags",
+        "-show_entries",
+        "format_tags:stream=codec_type,codec_name:stream_tags:stream_disposition=attached_pic",
         "-of", "json", str(path),
     ]
     try:
@@ -60,6 +62,10 @@ def probe(path: Path) -> dict:
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired, ValueError) as exc:
         raise AudioError("This doesn't look like an audio file we can read.") from exc
     streams = info.get("streams", [])
+    pictures = [s for s in streams if s.get("codec_type") == "video"]
+    # Cover artwork shows up as a video stream too, marked as an attached picture.
+    if not all(s.get("disposition", {}).get("attached_pic") for s in pictures):
+        raise AudioError("This is a video. Only music files are accepted.")
     audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
     if audio is None:
         raise AudioError("There is no audio in this file.")
@@ -67,9 +73,7 @@ def probe(path: Path) -> dict:
     found = {**audio.get("tags", {}), **info.get("format", {}).get("tags", {})}
     found = {k.lower(): v for k, v in found.items()}
     tags = {k: _clean(found[k]) for k in _TAGS if _clean(found.get(k, ""))}
-    cover = any(
-        s.get("codec_type") == "video" and s.get("codec_name") in _COVER_CODECS for s in streams
-    )
+    cover = any(s.get("codec_name") in _COVER_CODECS for s in pictures)
     return {"tags": tags, "cover": cover}
 
 
@@ -197,7 +201,9 @@ def _summed(sources: Sequence[Path], block_bytes: int = 1 << 20) -> Iterable[byt
         for source in sources:
             command = _ffmpeg(*_ONE_THREAD, "-i", str(source), "-map", "0:a", "-f", "f32le",
                               "pipe:1")
-            decoders.append(subprocess.Popen(command, stdout=subprocess.PIPE))
+            # Its messages can quote tags, which don't belong in the logs.
+            decoders.append(subprocess.Popen(command, stdout=subprocess.PIPE,
+                                             stderr=subprocess.DEVNULL))
         while True:
             blocks = [np.frombuffer(d.stdout.read(block_bytes), np.float32) for d in decoders]
             if not len(blocks[0]):

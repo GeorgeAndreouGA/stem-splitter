@@ -33,6 +33,15 @@ case "$(in_worker cat /sys/fs/cgroup/pids.max)" in
   *) ok "process limit" ;;
 esac
 
+echo "Nothing kept on disk"
+for service in web worker; do
+  [ "$(docker compose exec -T "$service" stat -f -c %T /data 2>/dev/null)" = tmpfs ] \
+    && ok "$service: tracks are held in memory" || fail "$service: /data is not in memory"
+  [ "$(docker compose exec -T "$service" cat /sys/fs/cgroup/memory.swap.max 2>/dev/null)" = 0 ] \
+    && ok "$service: cannot swap to the SD card" \
+    || fail "$service: may swap (enable the memory cgroup: docs/raspberry-pi.md)"
+done
+
 echo "Isolation"
 [ "$(in_worker ls /sys/class/net)" = lo ] && ok "worker has no network" || fail "worker has a network"
 [ "$(in_worker id -u)" = 10001 ] && ok "runs as an unprivileged user" || fail "unexpected user"

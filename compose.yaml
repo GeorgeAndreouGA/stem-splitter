@@ -1,6 +1,7 @@
 # Two containers from one image:
 #   web    takes uploads and serves stems. Has a network, never opens uploads.
 #   worker reads uploads and splits them. Has no network at all.
+# Tracks live in a memory-backed volume (bottom of this file), never on disk.
 # Settings come from a .env file next to this one (see .env.example).
 
 name: stem-splitter
@@ -27,8 +28,8 @@ x-hardened: &hardened
     MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-300}
     MAX_DURATION_MIN: ${MAX_DURATION_MIN:-15}
     MAX_QUEUE: ${MAX_QUEUE:-30}
-    RETENTION_HOURS: ${RETENTION_HOURS:-72}
-    MIN_FREE_MB: ${MIN_FREE_MB:-2048}
+    IDLE_MINUTES: ${IDLE_MINUTES:-30}
+    MIN_FREE_MB: ${MIN_FREE_MB:-768}
 
 services:
   web:
@@ -40,11 +41,13 @@ services:
       # publishing on 0.0.0.0 would bypass the Pi's firewall.
       - "${BIND_ADDRESS:-127.0.0.1}:${PORT:-8080}:8080"
     volumes:
-      - data:/data
+      - scratch:/data
     tmpfs:
       - /tmp:size=16m,mode=1777,noexec,nosuid,nodev
-    mem_limit: ${WEB_MEMORY:-384m}
-    memswap_limit: ${WEB_MEMORY:-384m}
+    # Files in the scratch volume count against whoever wrote them, so both
+    # limits sit above SCRATCH_SIZE. memswap = mem means nothing is ever swapped.
+    mem_limit: ${WEB_MEMORY:-3584m}
+    memswap_limit: ${WEB_MEMORY:-3584m}
     cpus: ${WEB_CPUS:-1.0}
     pids_limit: 128
     healthcheck:
@@ -63,11 +66,11 @@ services:
       APP_PASSWORD: ""  # the worker has no use for it
       THREADS: ${THREADS:-0}
     volumes:
-      - data:/data
+      - scratch:/data
     tmpfs:
       - /tmp:size=64m,mode=1777,noexec,nosuid,nodev
-    mem_limit: ${WORKER_MEMORY:-4g}
-    memswap_limit: ${WORKER_MEMORY:-4g}
+    mem_limit: ${WORKER_MEMORY:-5g}
+    memswap_limit: ${WORKER_MEMORY:-5g}
     cpus: ${WORKER_CPUS:-3.0}
     pids_limit: 128
     oom_score_adj: 500  # if the Pi runs short of memory, this goes first
@@ -80,4 +83,11 @@ services:
       start_period: 60s
 
 volumes:
-  data:
+  # Everything about a track is kept here, in RAM. Nothing reaches the SD card,
+  # and it is all gone when the containers stop.
+  scratch:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=${SCRATCH_SIZE:-3g},uid=10001,gid=10001,mode=0700,noexec,nosuid,nodev"

@@ -51,12 +51,21 @@ jobs:
       - run: python3 scripts/smoke_test.py http://127.0.0.1:8080/stems ci-only-password
       - name: Limits and isolation are in force
         run: |
-          test "$(docker compose exec -T worker cat /sys/fs/cgroup/memory.max)" = 4294967296
+          test "$(docker compose exec -T worker cat /sys/fs/cgroup/memory.max)" = 5368709120
+          test "$(docker compose exec -T web cat /sys/fs/cgroup/memory.max)" = 3758096384
           test "$(docker compose exec -T worker cat /sys/fs/cgroup/cpu.max)" = "200000 100000"
           test "$(docker compose exec -T worker cat /sys/fs/cgroup/pids.max)" = 128
           test "$(docker compose exec -T worker ls /sys/class/net)" = lo
           test "$(docker compose exec -T worker id -u)" = 10001
           ! docker compose exec -T web touch /srv/app/probe
+      - name: Nothing is kept
+        run: |
+          for service in web worker; do
+            test "$(docker compose exec -T $service stat -f -c %T /data)" = tmpfs
+            test "$(docker compose exec -T $service cat /sys/fs/cgroup/memory.swap.max)" = 0
+          done
+          test -z "$(docker compose exec -T web find /data/jobs /data/exports -type f)"
+          ! docker compose logs --no-color | grep -iE 'private%20name|private name|smoke test artist'
       - name: Speed and memory on this runner (not a Pi)
         run: docker compose run --rm -T worker python -m app.benchmark
       - name: Known vulnerabilities with a fix available
