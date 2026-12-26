@@ -164,6 +164,11 @@ def write_preview(samples: np.ndarray, destination: Path, *, gain: float) -> Non
                   str(destination)), samples, gain)
 
 
+# Downloads run in the web container: one thread per ffmpeg keeps it well under
+# the container's process limit.
+_ONE_THREAD = ["-threads", "1", "-filter_threads", "1"]
+
+
 def export(sources: Sequence[Path], destination: Path, fmt: str, title: str) -> None:
     """Convert our own FLAC stems (mixing them if there are several) for download."""
     extension, _, codec = EXPORT_FORMATS[fmt]
@@ -172,15 +177,16 @@ def export(sources: Sequence[Path], destination: Path, fmt: str, title: str) -> 
     if fmt in _COVER_FORMATS:
         cover = ["-map", "0:v?" if len(sources) == 1 else "1:v?",
                  "-c:v", "copy", "-disposition:v", "attached_pic"]
-    output = [*cover, "-metadata", f"title={title}", *codec, str(destination)]
+    output = [*cover, "-metadata", f"title={title}", *codec, "-threads", "1", str(destination)]
     if len(sources) == 1:
-        command = _ffmpeg("-i", str(sources[0]), "-map", "0:a", "-map_metadata", "0", *output)
+        command = _ffmpeg(*_ONE_THREAD, "-i", str(sources[0]), "-map", "0:a",
+                          "-map_metadata", "0", *output)
         _run(command, timeout=900)
     else:
         # The stems are added up here rather than with ffmpeg's amix filter,
         # which can leave stretches of an input out of the mix.
-        command = _ffmpeg(*_RAW_INPUT, "-i", str(sources[0]), "-map", "0:a",
-                          "-map_metadata", "1", *output)
+        command = _ffmpeg(*_ONE_THREAD, *_RAW_INPUT, "-threads", "1", "-i", str(sources[0]),
+                          "-map", "0:a", "-map_metadata", "1", *output)
         _encode(command, _summed(sources))
 
 
@@ -189,7 +195,8 @@ def _summed(sources: Sequence[Path], block_bytes: int = 1 << 20) -> Iterable[byt
     decoders = []
     try:
         for source in sources:
-            command = _ffmpeg("-i", str(source), "-map", "0:a", "-f", "f32le", "pipe:1")
+            command = _ffmpeg(*_ONE_THREAD, "-i", str(source), "-map", "0:a", "-f", "f32le",
+                              "pipe:1")
             decoders.append(subprocess.Popen(command, stdout=subprocess.PIPE))
         while True:
             blocks = [np.frombuffer(d.stdout.read(block_bytes), np.float32) for d in decoders]

@@ -113,6 +113,39 @@ def test_download_one_stem_a_mix_and_a_zip(client, settings, worker, tone):
     assert list((settings.data_dir / "exports").iterdir()) == [], "temporary files are removed"
 
 
+def test_downloads_at_the_same_time_are_converted_one_by_one(client, worker, tone, monkeypatch):
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    from app import audio
+
+    job_id = upload(client, tone).json()["job"]["id"]
+    worker.run_once()
+    running, most, lock, real = 0, 0, threading.Lock(), audio.export
+
+    def watched(*args):
+        nonlocal running, most
+        with lock:
+            running += 1
+            most = max(most, running)
+        try:
+            time.sleep(0.05)
+            real(*args)
+        finally:
+            with lock:
+                running -= 1
+
+    monkeypatch.setattr(audio, "export", watched)
+    url = f"/api/jobs/{job_id}"
+    paths = [f"{url}/download?stems=vocals,drums", f"{url}/zip?format=mp3",
+             f"{url}/download?stems=bass&format=aiff"]
+    with ThreadPoolExecutor(3) as pool:
+        codes = [r.status_code for r in pool.map(client.get, paths)]
+    assert codes == [200, 200, 200]
+    assert most == 1
+
+
 def test_delete(client, store, tone):
     job_id = upload(client, tone).json()["job"]["id"]
     assert client.delete(f"/api/jobs/{job_id}", headers=HEADERS).status_code == 204

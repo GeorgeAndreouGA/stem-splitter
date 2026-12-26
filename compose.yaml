@@ -46,7 +46,7 @@ services:
     mem_limit: ${WEB_MEMORY:-384m}
     memswap_limit: ${WEB_MEMORY:-384m}
     cpus: ${WEB_CPUS:-1.0}
-    pids_limit: 96
+    pids_limit: 128
     healthcheck:
       test: ["CMD", "python", "-m", "app.healthcheck", "web"]
       interval: 30s

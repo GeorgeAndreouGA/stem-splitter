@@ -16,7 +16,6 @@ import logging
 import os
 import secrets
 import shutil
-import threading
 import time
 import zipfile
 from functools import wraps
@@ -197,7 +196,10 @@ def create_app(settings: Settings) -> Guard:
     exports.mkdir(exist_ok=True)
     for leftover in exports.iterdir():
         leftover.unlink(missing_ok=True)
-    export_slots = threading.BoundedSemaphore(2)
+    # One conversion at a time: each runs several ffmpeg processes, and the
+    # container's process limit is deliberately tight. Waiting happens in the
+    # event loop, so queued downloads don't tie up threads.
+    export_slot = asyncio.Semaphore(1)
     uploading = 0
     limit_bytes = settings.max_upload_mb * 1024 * 1024
     base = settings.base_path
@@ -458,11 +460,11 @@ def create_app(settings: Settings) -> Guard:
         return FileResponse(path, media_type="audio/mpeg",
                             headers={"cache-control": "private, max-age=3600"})
 
-    def convert(sources: list, fmt: str, title: str) -> Path:
+    async def convert(sources: list, fmt: str, title: str) -> Path:
         target = exports / f"{secrets.token_hex(16)}.{audio.EXPORT_FORMATS[fmt][0]}"
-        with export_slots:
+        async with export_slot:
             try:
-                audio.export(sources, target, fmt, title)
+                await to_thread.run_sync(audio.export, sources, target, fmt, title)
             except BaseException:
                 target.unlink(missing_ok=True)
                 raise
@@ -488,7 +490,7 @@ def create_app(settings: Settings) -> Guard:
         if fmt == "flac" and len(names) == 1:
             path = sources[0]  # already in this format
         else:
-            path = await to_thread.run_sync(convert, sources, fmt, title)
+            path = await convert(sources, fmt, title)
             cleanup = BackgroundTask(path.unlink, missing_ok=True)
         return FileResponse(path, media_type=media_type,
                             filename=download_name(title, extension), background=cleanup)
@@ -499,18 +501,18 @@ def create_app(settings: Settings) -> Guard:
         names, fmt = _stems_param(request, default=STEMS), _format_param(request)
         extension = audio.EXPORT_FORMATS[fmt][0]
 
-        def generate():
+        async def generate():
             buffer = _ZipBuffer()
             with zipfile.ZipFile(buffer, "w", zipfile.ZIP_STORED) as archive:
                 for name in names:
                     title = f"{job['title']} ({_LABELS[name]})"
-                    converted = convert(sources_for(job, [name]), fmt, title)
+                    converted = await convert(sources_for(job, [name]), fmt, title)
                     try:
                         entry = zipfile.ZipInfo(download_name(title, extension),
                                                 time.localtime()[:6])
                         with archive.open(entry, "w", force_zip64=True) as out, \
                                 open(converted, "rb") as source:
-                            while chunk := source.read(1 << 20):
+                            while chunk := await to_thread.run_sync(source.read, 1 << 20):
                                 out.write(chunk)
                                 yield buffer.take()
                     finally:
