@@ -102,6 +102,18 @@ Keep the Pi itself patched too (`sudo apt update && sudo apt full-upgrade`, or
 
 ## Where the files are
 
-Uploads and stems live in the `stem-splitter_data` volume and are deleted after
-`RETENTION_HOURS`. `docker compose down` keeps them; `docker compose down -v`
-deletes them. An SSD is kinder than an SD card if you split a lot.
+Nowhere for long. Uploads and stems are held in memory (the
+`stem-splitter_scratch` volume, `SCRATCH_SIZE`) and are wiped when the page that
+added them is closed or refreshed. See
+[what the server keeps](security.md#what-the-server-keeps). Step 1 matters for
+this too: without the memory cgroup the containers may swap to the SD card.
+
+If you installed a version that saved tracks to disk, delete them and take the
+new settings:
+
+```bash
+docker compose down
+docker volume rm stem-splitter_data
+cp .env.example .env && chmod 600 .env     # then set APP_PASSWORD and BASE_PATH again
+docker compose up -d --build
+```

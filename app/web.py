@@ -3,12 +3,18 @@
 It never opens an uploaded file. The only audio it processes is its own
 finished stems, when converting them for download.
 
+Each open page gets its own tracks, told apart by a random id it sends as
+X-Visit, and they are wiped when it says goodbye or falls silent. File names are
+sent in a header rather than the address, so that no access log records them.
+
     python -m app.web
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import errno
 import hashlib
 import hmac
 import json
@@ -21,7 +27,7 @@ import time
 import zipfile
 from functools import wraps
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 from anyio import to_thread
 from starlette.applications import Starlette
@@ -43,7 +49,8 @@ from starlette.staticfiles import StaticFiles
 
 from . import __version__, audio
 from .config import Settings
-from .jobs import QUALITIES, STEMS, JobGone, JobStore
+from .jobs import QUALITIES, STEMS, VISIT_ID, JobGone, JobStore
+from .safelog import where
 
 log = logging.getLogger("web")
 
@@ -54,6 +61,10 @@ SESSION_SECONDS = 30 * 24 * 3600
 MAX_PARALLEL_UPLOADS = 4
 UPLOAD_IDLE_SECONDS = 60
 WORKER_SILENT_SECONDS = 180
+SWEEP_SECONDS = 30
+_FULL = ("The server's temporary space is full. Delete tracks you've downloaded, "
+         "then try again.")
+_LEFT = "This page was closed. Refresh it and add the track again."
 
 SECURITY_HEADERS = {
     "content-security-policy": (
@@ -94,8 +105,12 @@ class Guard:
             scope = dict(scope, path=path[len(base):])
             scope.pop("raw_path", None)
 
+        started = False
+
         async def send_with_headers(message):
+            nonlocal started
             if message["type"] == "http.response.start":
+                started = True
                 headers = list(message.get("headers", []))
                 present = {name.lower() for name, _ in headers}
                 extra = dict(SECURITY_HEADERS)
@@ -107,7 +122,15 @@ class Guard:
                 message["headers"] = headers
             await send(message)
 
-        await self.app(scope, receive, send_with_headers)
+        try:
+            await self.app(scope, receive, send_with_headers)
+        except Exception as exc:
+            # Caught here so the server doesn't print the message, which can
+            # quote a track's name. A response already under way is cut short.
+            log.error("request failed: %s", where(exc))
+            if not started:
+                await JSONResponse({"error": "Something went wrong on the server."},
+                                   status_code=500)(scope, receive, send_with_headers)
 
 
 class Sessions:
@@ -230,6 +253,15 @@ def create_app(settings: Settings) -> Guard:
 
         return wrapper
 
+    def visit_of(request: Request) -> str:
+        visit = request.headers.get("x-visit", "")
+        if not VISIT_ID.fullmatch(visit):
+            raise HTTPException(400, "Send the page's id as an X-Visit header.")
+        return visit
+
+    def short_of_room() -> bool:
+        return store.free_bytes() < settings.min_free_mb * 1024 * 1024
+
     def load(request: Request) -> dict:
         job = store.get(request.path_params["job_id"])
         if job is None:
@@ -244,7 +276,7 @@ def create_app(settings: Settings) -> Guard:
 
     # -- representations ------------------------------------------------------
 
-    def public(job: dict, positions: dict) -> dict:
+    def public(job: dict, positions: dict, waiting: bool | None = None) -> dict:
         ready = bool(job["quality"])
         resting = job["status"] in ("done", "failed")
         has_input = (store.path(job["id"]) / job["input"]).is_file()
@@ -255,9 +287,9 @@ def create_app(settings: Settings) -> Guard:
                 "finished_at")
         data = {k: job.get(k) for k in keys}
         data["queue_position"] = positions.get(job["id"])
-        data["expires_at"] = (
-            job["finished_at"] + settings.retention_hours * 3600 if resting else None
-        )
+        if waiting is None:
+            waiting = short_of_room() and store.has_finished_tracks()
+        data["waiting_for_space"] = job["status"] == "queued" and waiting
         data["can_improve"] = resting and job["quality"] == "quick" and has_input
         data["can_retry"] = job["status"] == "failed" and has_input
         data["can_cancel"] = not resting and job["quality"] == "quick"
@@ -334,7 +366,7 @@ def create_app(settings: Settings) -> Guard:
             "max_upload_mb": settings.max_upload_mb,
             "max_duration_min": settings.max_duration_min,
             "max_queue": settings.max_queue,
-            "retention_hours": settings.retention_hours,
+            "idle_minutes": settings.idle_minutes,
             "upload_extensions": audio.UPLOAD_EXTENSIONS,
             "formats": list(audio.EXPORT_FORMATS),
             "stems": STEMS,
@@ -344,13 +376,37 @@ def create_app(settings: Settings) -> Guard:
 
     @protected
     async def list_jobs(request: Request):
+        visit = visit_of(request)
+        store.heard_from(visit)
+        jobs = [] if store.has_left(visit) else store.of_visit(visit)
         order = positions()
-        return JSONResponse({"jobs": [public(j, order) for j in store.all()]})
+        waiting = short_of_room() and store.has_finished_tracks()
+        return JSONResponse({"jobs": [public(j, order, waiting) for j in jobs]})
+
+    async def goodbye(request: Request):
+        """The page is being closed or refreshed: wipe what it uploaded."""
+        # Sent with sendBeacon, which can't add our custom header. The id in the
+        # body is a secret only that page has, so it proves as much.
+        if request.headers.get("sec-fetch-site", "same-origin") not in ("same-origin", "none"):
+            raise HTTPException(403, "Cross-site requests are not allowed.")
+        if not authenticated(request):
+            raise HTTPException(401, "Enter the password to continue.")
+        body = b""
+        async for chunk in request.stream():
+            body += chunk
+            if len(body) > 64:
+                raise HTTPException(413, "Request too large.")
+        visit = body.decode("latin-1")
+        if not VISIT_ID.fullmatch(visit):
+            raise HTTPException(400, "Send the page's id.")
+        await to_thread.run_sync(store.leave, visit)
+        return Response(status_code=204)
 
     @protected
     async def create_job(request: Request):
         nonlocal uploading
-        name = clean_name(request.query_params.get("filename", ""))
+        visit = visit_of(request)
+        name = clean_name(unquote(request.headers.get("x-file-name", "")))
         extension = Path(name).suffix.lower()
         if extension not in audio.UPLOAD_EXTENSIONS:
             raise HTTPException(415, "Use an audio file: " + " ".join(audio.UPLOAD_EXTENSIONS))
@@ -366,9 +422,10 @@ def create_app(settings: Settings) -> Guard:
             raise HTTPException(429, "The queue is full. Try again when a track has finished.")
         if uploading >= MAX_PARALLEL_UPLOADS:
             raise HTTPException(429, "Too many uploads at once.", headers={"retry-after": "5"})
-        free = shutil.disk_usage(settings.data_dir).free
-        if free - declared < settings.min_free_mb * 1024 * 1024:
-            raise HTTPException(507, "The server is low on disk space. Delete some tracks first.")
+        if store.free_bytes() - declared < settings.min_free_mb * 1024 * 1024:
+            raise HTTPException(507, _FULL)
+        if not store.see(visit):
+            raise HTTPException(410, _LEFT)
 
         uploading += 1
         staging = None
@@ -394,9 +451,11 @@ def create_app(settings: Settings) -> Guard:
                 raise HTTPException(400, "The file is empty.")
 
             # The same file again: reuse what we have instead of splitting twice.
-            existing = store.find_duplicate(digest.hexdigest())
+            existing = store.find_duplicate(digest.hexdigest(), visit)
             if existing:
-                if existing["status"] == "failed":
+                # A file that was rejected is gone, so it can't be queued again.
+                kept = (store.path(existing["id"]) / existing["input"]).is_file()
+                if existing["status"] == "failed" and kept:
                     existing = queue_again(existing, quality)
                 elif (existing["status"] == "done" and quality == "best"
                       and existing["quality"] == "quick"):
@@ -405,7 +464,7 @@ def create_app(settings: Settings) -> Guard:
 
             now = time.time()
             job = {
-                "id": job_id, "name": name, "title": Path(name).stem,
+                "id": job_id, "visit": visit, "name": name, "title": Path(name).stem,
                 "input": f"input{extension}", "sha256": digest.hexdigest(), "size": size,
                 "status": "queued", "stage": None, "progress": 0.0, "eta_seconds": None,
                 "attempts": 0, "requested": quality, "quality": None, "error": None,
@@ -413,11 +472,18 @@ def create_app(settings: Settings) -> Guard:
                 "sizes": {}, "created_at": now, "queued_at": now, "finished_at": None,
             }
             store.commit(staging, job)
+            if store.has_left(visit):  # it said goodbye while the file was coming in
+                store.delete(job_id)
+                raise HTTPException(410, _LEFT)
             log.info("queued job=%s bytes=%d quality=%s", job_id, size, quality)
             return JSONResponse({"job": public(job, positions()), "duplicate": False},
                                 status_code=201)
         except ClientDisconnect:
             return Response(status_code=400)
+        except OSError as exc:
+            if exc.errno == errno.ENOSPC:
+                raise HTTPException(507, _FULL) from None
+            raise
         finally:
             uploading -= 1
             if staging is not None:
@@ -478,16 +544,17 @@ def create_app(settings: Settings) -> Guard:
         path = store.path(job["id"]) / "preview" / f"{name}.mp3"
         if name not in STEMS or not path.is_file():
             raise HTTPException(404, "No such stem.")
-        return FileResponse(path, media_type="audio/mpeg",
-                            headers={"cache-control": "private, max-age=3600"})
+        return FileResponse(path, media_type="audio/mpeg")
 
     async def convert(sources: list, fmt: str, title: str) -> Path:
         target = exports / f"{secrets.token_hex(16)}.{audio.EXPORT_FORMATS[fmt][0]}"
         async with export_slot:
             try:
                 await to_thread.run_sync(audio.export, sources, target, fmt, title)
-            except BaseException:
+            except BaseException as exc:
                 target.unlink(missing_ok=True)
+                if isinstance(exc, Exception) and store.free_bytes() < 16 * 1024 * 1024:
+                    raise HTTPException(507, _FULL) from None
                 raise
         return target
 
@@ -550,7 +617,6 @@ def create_app(settings: Settings) -> Guard:
                             headers=exc.headers)
 
     async def on_crash(request: Request, exc: Exception):
-        log.exception("unhandled error path=%s", request.url.path)
         return JSONResponse({"error": "Something went wrong on the server."}, status_code=500,
                             headers=SECURITY_HEADERS)
 
@@ -562,6 +628,7 @@ def create_app(settings: Settings) -> Guard:
         Route("/api/login", login, methods=["POST"]),
         Route("/api/logout", logout, methods=["POST"]),
         Route("/api/config", config),
+        Route("/api/goodbye", goodbye, methods=["POST"]),
         Route("/api/jobs", list_jobs, methods=["GET"]),
         Route("/api/jobs", create_job, methods=["POST"]),
         Route(job_url, get_job, methods=["GET"]),
@@ -578,8 +645,30 @@ def create_app(settings: Settings) -> Guard:
     hosts = list(settings.allowed_hosts)
     if "*" not in hosts:
         hosts += ["127.0.0.1", "localhost"]  # the container's own health check
+
+    async def tidy(stop: asyncio.Event):
+        while not stop.is_set():
+            try:
+                for job_id in await to_thread.run_sync(store.sweep, settings.idle_minutes * 60):
+                    log.info("wiped job=%s", job_id)
+            except Exception as exc:
+                log.error("tidying failed: %s", where(exc))
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(stop.wait(), SWEEP_SECONDS)
+
+    @contextlib.asynccontextmanager
+    async def lifespan(_app):
+        stop = asyncio.Event()
+        task = asyncio.create_task(tidy(stop))
+        try:
+            yield
+        finally:
+            stop.set()
+            await task
+
     app = Starlette(
         routes=routes,
+        lifespan=lifespan,
         middleware=[Middleware(TrustedHostMiddleware, allowed_hosts=hosts, www_redirect=False)],
         exception_handlers={HTTPException: on_error, Exception: on_crash},
     )
@@ -613,9 +702,10 @@ def main() -> None:
     settings = Settings.from_env()
     if not settings.password:
         log.warning("No APP_PASSWORD set: anyone who can reach this address can use it.")
+    # No access log: it would be a list of who asked for what.
     uvicorn.run(create_app(settings), host=settings.host, port=settings.port,
                 server_header=False, proxy_headers=False, limit_concurrency=64,
-                timeout_keep_alive=5, timeout_graceful_shutdown=10)
+                timeout_keep_alive=5, timeout_graceful_shutdown=10, access_log=False)
 
 
 if __name__ == "__main__":

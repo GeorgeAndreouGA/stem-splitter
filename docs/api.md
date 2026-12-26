@@ -2,7 +2,13 @@
 
 All URLs are relative to the app's address (including `BASE_PATH`). Requests
 that change something (`POST`, `DELETE`) must send the header
-`X-Requested-With: stem-splitter`. Errors are `{"error": "plain sentence"}`.
+`X-Requested-With: stem-splitter` (`api/goodbye` excepted). Errors are
+`{"error": "plain sentence"}`.
+
+Tracks belong to the page that uploaded them. A page makes up 32 random hex
+characters, keeps them in memory only, and sends them as `X-Visit` when it
+lists or uploads. A job's own address needs no `X-Visit`: its id is a random
+secret that only that page was told.
 
 | Request | Result |
 |---|---|
@@ -11,8 +17,9 @@ that change something (`POST`, `DELETE`) must send the header
 | `POST api/login` `{"password": "…"}` | 204 and a session cookie; 401 wrong; 429 too many tries |
 | `POST api/logout` | 204 |
 | `GET api/config` | limits, `formats`, `stems`, `upload_extensions` |
-| `GET api/jobs` | `{"jobs": [job, …]}`, oldest first |
-| `POST api/jobs?filename=…&quality=quick\|best` | body is the raw file. 201 `{"job", "duplicate": false}`; 200 with `duplicate: true` if this exact file is already there |
+| `GET api/jobs` (`X-Visit`) | `{"jobs": [job, …]}`, this page's, oldest first. Also tells the server the page is still there |
+| `POST api/jobs?quality=quick\|best` (`X-Visit`, `X-File-Name`) | body is the raw file; the name is percent-encoded in the header, so it is in no access log. 201 `{"job", "duplicate": false}`; 200 with `duplicate: true` if this page already added this exact file |
+| `POST api/goodbye` | body is the visit id. 204; everything that page uploaded is wiped. Meant for `navigator.sendBeacon` |
 | `GET api/jobs/{id}` | job |
 | `DELETE api/jobs/{id}` | 204. Also cancels a running split |
 | `POST api/jobs/{id}/improve` | job, queued for the best quality |
@@ -32,6 +39,7 @@ original minus vocals). Formats: `wav`, `aiff`, `flac` (24-bit), `mp3` (320k).
 {
   "id": "32 hex characters",
   "name": "uploaded file name",
+  "waiting_for_space": false,
   "title": "Artist - Title, or the file name without extension",
   "status": "queued | processing | done | failed",
   "stage": "decoding | splitting | saving | null",
@@ -48,13 +56,16 @@ original minus vocals). Formats: `wav`, `aiff`, `flac` (24-bit), `mp3` (320k).
   "error": null,
   "created_at": 1798243667.0,
   "finished_at": null,
-  "expires_at": null,
   "can_improve": false,
   "can_retry": false,
   "can_cancel": false,
   "stems": [{"name": "vocals", "preview": "api/jobs/…/preview/vocals?v=…", "flac_bytes": 1429050}]
 }
 ```
+
+Music files only (`upload_extensions` in `api/config`); a file with a video
+stream is refused and deleted, whatever its name. `waiting_for_space` is true
+for a queued track that will start once something has been deleted.
 
 While a track is being improved, `quality` stays `quick` and `stems` stay
 playable; they are replaced when the best split finishes. A running "improve"

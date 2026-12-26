@@ -3,6 +3,7 @@ from __future__ import annotations
 import subprocess
 import time
 from pathlib import Path
+from urllib.parse import quote
 
 import numpy as np
 import pytest
@@ -15,6 +16,7 @@ from app.worker import Worker
 
 RATE = 44100
 HEADERS = {"X-Requested-With": "stem-splitter"}
+VISIT = "a" * 32  # the page that does the uploading, unless a test says otherwise
 
 
 class FakeEngine:
@@ -79,7 +81,7 @@ def worker(settings, store, engines):
 
 @pytest.fixture
 def client(settings, store):
-    with TestClient(create_app(settings)) as test_client:
+    with TestClient(create_app(settings), headers={"X-Visit": VISIT}) as test_client:
         yield test_client
 
 
@@ -89,19 +91,24 @@ def tone(tmp_path):
 
 
 def upload(client, data: bytes, name: str = "Night Drive.wav", quality: str = "quick",
-           prefix: str = ""):
-    return client.post(f"{prefix}/api/jobs", params={"filename": name, "quality": quality},
-                       content=data, headers=HEADERS)
+           prefix: str = "", visit: str | None = None):
+    headers = {**HEADERS, "X-File-Name": quote(name)}
+    if visit:
+        headers["X-Visit"] = visit
+    return client.post(f"{prefix}/api/jobs", params={"quality": quality}, content=data,
+                       headers=headers)
 
 
 def queued_job(store: JobStore, *, requested="quick", queued_at=None, status="queued",
-               attempts=0, sha="x", finished_at=None) -> dict:
+               attempts=0, sha="x", finished_at=None, visit=VISIT) -> dict:
     """Put a job straight into the store, without an upload."""
     job_id, staging = store.create_staging()
     now = time.time() if queued_at is None else queued_at
     (staging / "input.wav").write_bytes(b"x")
-    job = {"id": job_id, "name": "a.wav", "title": "a", "input": "input.wav", "sha256": sha,
-           "size": 1, "status": status, "stage": None, "progress": 0.0, "eta_seconds": None,
+    store.see(visit)
+    job = {"id": job_id, "visit": visit, "name": "a.wav", "title": "a",
+           "input": "input.wav", "sha256": sha, "size": 1,
+           "status": status, "stage": None, "progress": 0.0, "eta_seconds": None,
            "attempts": attempts, "requested": requested, "quality": None, "error": None,
            "created_at": now, "queued_at": now, "finished_at": finished_at}
     store.commit(staging, job)

@@ -8,6 +8,13 @@ const STEMS = ["vocals", "drums", "bass", "other"];
 const NAMES = { vocals: "Vocals", drums: "Drums", bass: "Bass", other: "Other" };
 const HEADERS = { "X-Requested-With": "stem-splitter" };
 const APP_TITLE = "Stem Splitter";
+const VIDEO = /\.(mp4|m4v|mov|mkv|webm|avi)$/i;
+
+// The server holds tracks only for as long as the page that added them. The
+// page's id lives in memory alone, so a refresh starts again with nothing.
+const newVisit = () => Array.from(crypto.getRandomValues(new Uint8Array(16)),
+  (byte) => byte.toString(16).padStart(2, "0")).join("");
+let visit = newVisit();
 
 const $ = (id) => document.getElementById(id);
 const narrow = matchMedia("(max-width: 760px)");
@@ -29,6 +36,7 @@ const state = {
   format: stored("format", "wav"),
   confirming: null, // id of the job asking "Delete this track?"
   cancelling: new Set(),
+  taken: new Set(), // stems that have been downloaded, so leaving loses nothing
   peaks: new Map(), // job id -> {of, data, loading}
   offline: false,
   workerDown: false,
@@ -99,7 +107,8 @@ class ApiError extends Error {
 async function api(path, options = {}) {
   let response;
   try {
-    response = await fetch(path, { ...options, headers: { ...HEADERS, ...options.headers } });
+    const headers = { ...HEADERS, "X-Visit": visit, ...options.headers };
+    response = await fetch(path, { ...options, headers });
   } catch {
     throw new ApiError("Can't reach the server.", 0);
   }
@@ -134,6 +143,10 @@ async function poll() {
   try {
     const { jobs } = await api("api/jobs");
     if (ticket !== pollTicket) return;
+    const listed = new Set(jobs.map((job) => job.id));
+    if (state.jobs.some((job) => !listed.has(job.id))) {
+      say("Tracks were wiped from the server while this page was away. Add them again.", true, 60000);
+    }
     state.jobs = jobs.reverse();
     state.offline = false;
     for (const id of state.cancelling) {
@@ -202,6 +215,7 @@ function applyLevels() {
 }
 
 function placeInLine(job) {
+  if (job.waiting_for_space) return "Waiting for room. Delete tracks you've already downloaded";
   return job.queue_position > 1 ? `Number ${job.queue_position} in line` : "Next in line";
 }
 
@@ -238,21 +252,18 @@ function renderHeader() {
 
   setText($("library-count"), plural(state.jobs.length, "track"));
   $("improve-all").hidden = !state.jobs.some((job) => job.can_improve);
-  const hours = state.config.retention_hours;
-  const kept = hours % 24 ? plural(hours, "hour") : plural(hours / 24, "day");
-  setText($("retention"), `Tracks are removed ${kept} after splitting.`);
   $("signout").hidden = !state.authRequired;
 }
 
 let messageTimer = 0;
 
-function say(text, error = false) {
+function say(text, error = false, milliseconds = 8000) {
   state.message = { text, error };
   clearTimeout(messageTimer);
   messageTimer = setTimeout(() => {
     state.message = null;
     renderNotice();
-  }, 8000);
+  }, milliseconds);
   renderNotice();
 }
 
@@ -392,7 +403,7 @@ function renderMix(job) {
 function renderProgress(job, upload) {
   let big;
   let text;
-  let note = "Tracks are split one at a time. You can close this page and the splitting carries on.";
+  let note = "Keep this page open: closing or refreshing it wipes the track. Locking your screen is fine.";
   let cancel = "Cancel";
   let retry = false;
   if (upload) {
@@ -620,6 +631,9 @@ function statusOf(job) {
     return { text: `${doing} ${percent(job.progress)}`, meter: job.progress };
   }
   if (job.status === "queued") {
+    if (job.waiting_for_space) {
+      return { text: stems ? "Ready, needs room to improve" : "Waiting for room", kind: "waiting" };
+    }
     if (stems) return { text: "Ready, waiting to improve" };
     const place = job.queue_position > 1 ? `number ${job.queue_position} in line` : "next";
     return { text: `Waiting, ${place}`, kind: "waiting" };
@@ -751,7 +765,8 @@ function addFiles(files) {
     const upload = { key: ++uploadCount, file, name: file.name, status: "waiting", progress: 0 };
     const extension = (file.name.match(/\.[^.]+$/)?.[0] ?? "").toLowerCase();
     let refused = "";
-    if (!extensions.includes(extension)) refused = "This isn't an audio file we can read";
+    if (VIDEO.test(file.name)) refused = "Videos aren't accepted. Add a music file";
+    else if (!extensions.includes(extension)) refused = "This isn't an audio file we can read";
     else if (file.size > limit * 1024 * 1024) refused = `Over the ${limit} MB limit`;
     if (refused) Object.assign(upload, { status: "failed", error: refused, final: true });
     else state.follow = true;
@@ -776,9 +791,10 @@ function pump() {
   upload.status = "sending";
   const request = new XMLHttpRequest(); // unlike fetch, this reports upload progress
   upload.xhr = request;
-  const query = new URLSearchParams({ filename: upload.name, quality: "quick" });
-  request.open("POST", `api/jobs?${query}`);
-  for (const [name, value] of Object.entries(HEADERS)) request.setRequestHeader(name, value);
+  request.open("POST", "api/jobs?quality=quick");
+  // The name goes in a header so that it doesn't end up in any access log.
+  const headers = { ...HEADERS, "X-Visit": visit, "X-File-Name": encodeURIComponent(upload.name) };
+  for (const [name, value] of Object.entries(headers)) request.setRequestHeader(name, value);
   request.upload.addEventListener("progress", (event) => {
     if (!event.lengthComputable) return;
     const before = percent(upload.progress);
@@ -826,6 +842,31 @@ function uploaded(upload, request) {
   render();
   pump();
   poll();
+}
+
+// -- leaving -----------------------------------------------------------------
+
+/** Would closing the page now lose anything? */
+function unsaved() {
+  return state.uploads.some((u) => u.status !== "failed") || state.jobs.some(
+    (job) => running(job) || (job.stems.length > 0 && !state.taken.has(stemKey(job))));
+}
+
+function noteDownload(event) {
+  const job = current();
+  if (job && event.currentTarget.hasAttribute("href")) state.taken.add(stemKey(job));
+}
+
+/** Stop using this page's id and forget everything that went with it. */
+function startOver() {
+  for (const upload of state.uploads) upload.xhr?.abort();
+  clearTimeout(retryTimer);
+  pollTicket += 1;
+  player.reset();
+  visit = newVisit();
+  Object.assign(state, { jobs: [], uploads: [], loaded: false, selected: null });
+  state.peaks.clear();
+  state.taken.clear();
 }
 
 // -- signing in --------------------------------------------------------------
@@ -974,13 +1015,16 @@ $("signin-form").addEventListener("submit", async (event) => {
 });
 
 $("signout").addEventListener("click", async () => {
-  for (const upload of state.uploads) upload.xhr?.abort();
-  state.uploads = [];
+  const leaving = visit;
+  startOver();
+  await api("api/goodbye", { method: "POST", body: leaving }).catch(() => {});
   await api("api/logout", { method: "POST" }).catch(() => {});
-  Object.assign(state, { jobs: [], loaded: false, selected: null });
-  state.peaks.clear();
   showSignIn();
 });
+
+for (const link of [$("dl-main"), ...document.querySelectorAll(".lane .save")]) {
+  link.addEventListener("click", noteDownload);
+}
 
 // Files can be dropped anywhere on the page.
 let dragDepth = 0;
@@ -1019,7 +1063,14 @@ addEventListener("keydown", (event) => {
 });
 
 addEventListener("beforeunload", (event) => {
-  if (state.uploads.some((u) => u.status !== "failed")) event.preventDefault();
+  if (unsaved()) event.preventDefault();
+});
+// Closing or refreshing wipes this page's tracks. A locked phone or a switch to
+// another app doesn't fire this, so nothing is lost then.
+addEventListener("pagehide", (event) => {
+  if (event.persisted) return; // kept for the Back button, so not gone yet
+  if (state.signedIn) navigator.sendBeacon("api/goodbye", visit);
+  startOver(); // should the page live on after all, it starts empty
 });
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden) poll();

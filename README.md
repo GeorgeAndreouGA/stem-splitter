@@ -2,7 +2,8 @@
 
 A free, self-hosted stem splitter for DJs. Drop in a track and get **vocals,
 drums, bass, the rest** and an **instrumental** as separate files. It runs on a
-Raspberry Pi 5 (8 GB); your music never leaves your machine.
+Raspberry Pi 5 (8 GB); your music never leaves your own network, and **the server
+keeps nothing**: download your stems, close the page, and they are gone.
 
 ## What it does
 
@@ -16,8 +17,10 @@ Raspberry Pi 5 (8 GB); your music never leaves your machine.
 - **BPM and key** (with Camelot code), estimated from the separated stems.
 - **Listen before you download.** The four stems play together with mute, solo
   and one-tap Acapella and Instrumental, on a laptop or a phone, light or dark.
-- **A queue that survives restarts**, with progress, time left, retry and
-  cancel. The same file uploaded twice is only split once.
+- **A queue** with progress, time left, retry and cancel. The same file added
+  twice is only split once.
+- **Nothing saved.** Tracks are held in memory only, and wiped when you close or
+  refresh the page. Music files only: video is refused.
 - No accounts, no upload caps beyond the safety limits you set.
 
 ## Quick start
@@ -52,17 +55,19 @@ The best-quality split needs about 1.4 GB of RAM at its peak.
 ## Settings
 
 See [.env.example](.env.example). The main ones: `APP_PASSWORD`, `BASE_PATH`,
-`MAX_DURATION_MIN` (15), `MAX_UPLOAD_MB` (300), `RETENTION_HOURS` (72),
-`WORKER_CPUS` (3).
+`MAX_DURATION_MIN` (15), `MAX_UPLOAD_MB` (300), `SCRATCH_SIZE` (3g of memory
+for tracks), `IDLE_MINUTES` (30), `WORKER_CPUS` (3).
 
 ## How it works
 
-Two containers from one image share a data volume:
+Two containers from one image share a volume held in memory:
 
-- `web` takes uploads and serves results. It never opens an uploaded file.
+- `web` takes uploads and serves results. It never opens an uploaded file, and
+  wipes a page's tracks when it says goodbye or falls silent.
 - `worker` reads uploads and splits them, one at a time. It has no network.
 
-The queue is a folder per track, no database. Details:
+The queue is a folder per track, no database. Details of what is kept and for
+how long: [docs/security.md](docs/security.md#what-the-server-keeps). More:
 [docs/api.md](docs/api.md), [docs/security.md](docs/security.md).
 
 ## Development

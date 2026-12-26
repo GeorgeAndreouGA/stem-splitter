@@ -7,7 +7,7 @@ import pytest
 from starlette.testclient import TestClient
 
 from app.web import clean_name, create_app, download_name
-from tests.conftest import HEADERS, upload
+from tests.conftest import HEADERS, VISIT, upload
 
 
 def test_upload_queues_the_track_and_reports_its_place(client, tone):
@@ -25,8 +25,11 @@ def test_the_same_file_twice_is_not_split_twice(client, store, tone):
     assert len(store.all()) == 1
 
 
-@pytest.mark.parametrize("name, data, status", [
+@pytest.mark.parametrize("name, data, status", ids=str.split(
+    "text mp4 webm script noname empty toobig"), argvalues=[
     ("notes.txt", b"hello", 415),
+    ("clip.mp4", b"abc", 415),
+    ("clip.webm", b"abc", 415),
     ("run.sh", b"#!/bin/sh", 415),
     ("", b"abc", 415),
     ("empty.wav", b"", 400),
@@ -53,7 +56,8 @@ def test_queue_has_a_limit(client):
 
 
 def test_low_disk_space_refuses_uploads(settings, store, tone):
-    with TestClient(create_app(replace(settings, min_free_mb=10**9))) as client:
+    app = create_app(replace(settings, min_free_mb=10**9))
+    with TestClient(app, headers={"X-Visit": VISIT}) as client:
         assert upload(client, tone).status_code == 507
 
 
@@ -158,7 +162,8 @@ def test_delete(client, store, tone):
 
 @pytest.fixture
 def subpath_client(settings, store):
-    with TestClient(create_app(replace(settings, base_path="/example"))) as test_client:
+    app = create_app(replace(settings, base_path="/example"))
+    with TestClient(app, headers={"X-Visit": VISIT}) as test_client:
         yield test_client
 
 
@@ -207,7 +212,7 @@ def test_the_page_and_everything_it_loads_is_served(subpath_client):
 @pytest.fixture
 def locked(settings, store):
     app = create_app(replace(settings, password="correct horse", base_path="/example"))
-    with TestClient(app, base_url="https://testserver") as test_client:
+    with TestClient(app, base_url="https://testserver", headers={"X-Visit": VISIT}) as test_client:
         yield test_client
 
 
