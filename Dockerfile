@@ -52,6 +52,8 @@ RUN apt-get update \
 COPY --from=deps /opt/venv /opt/venv
 COPY --from=models /models /models
 COPY app /srv/app
+# A checkout made under a strict umask would otherwise be unreadable to the app.
+RUN chmod -R u=rwX,go=rX /srv/app
 
 ENV PATH=/opt/venv/bin:$PATH \
     PYTHONDONTWRITEBYTECODE=1 \

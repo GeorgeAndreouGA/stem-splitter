@@ -31,6 +31,7 @@ docker compose up -d --build
 ```
 
 Open <http://127.0.0.1:8080/>. The first build downloads about 250 MB of models.
+On a machine with fewer than 3 cores, lower `WORKER_CPUS` in `.env` first.
 
 For the Pi, with rootless Docker and nginx in front:
 [docs/raspberry-pi.md](docs/raspberry-pi.md). To serve it at

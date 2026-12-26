@@ -108,11 +108,12 @@ def _blocks(samples: np.ndarray, gain: float, block: int = 1 << 18) -> Iterable[
         yield (np.asarray(samples[start : start + block]) * np.float32(gain)).tobytes()
 
 
-def _feed(command: list[str], samples: np.ndarray, gain: float) -> None:
+def _encode(command: list[str], chunks: Iterable[bytes]) -> None:
+    """Run an encoder, feeding it raw samples on standard input."""
     with tempfile.TemporaryFile() as errors:
         process = subprocess.Popen(command, stdin=subprocess.PIPE, stderr=errors)
         try:
-            for chunk in _blocks(samples, gain):
+            for chunk in chunks:
                 process.stdin.write(chunk)
             process.stdin.close()
             if process.wait(timeout=900) != 0:
@@ -125,6 +126,10 @@ def _feed(command: list[str], samples: np.ndarray, gain: float) -> None:
             if process.poll() is None:
                 process.kill()
                 process.wait()
+
+
+def _feed(command: list[str], samples: np.ndarray, gain: float) -> None:
+    _encode(command, _blocks(samples, gain))
 
 
 _RAW_INPUT = ["-f", "f32le", "-ar", str(SAMPLE_RATE), "-ac", str(CHANNELS), "-i", "pipe:0"]
@@ -163,16 +168,39 @@ def export(sources: Sequence[Path], destination: Path, fmt: str, title: str) -> 
     """Convert our own FLAC stems (mixing them if there are several) for download."""
     extension, _, codec = EXPORT_FORMATS[fmt]
     assert destination.suffix == f".{extension}"
-    command = _ffmpeg()
-    for source in sources:
-        command += ["-i", str(source)]
-    if len(sources) > 1:
-        labels = "".join(f"[{i}:a]" for i in range(len(sources)))
-        command += ["-filter_complex", f"{labels}amix=inputs={len(sources)}:normalize=0[mix]",
-                    "-map", "[mix]"]
-    else:
-        command += ["-map", "0:a"]
+    cover = []
     if fmt in _COVER_FORMATS:
-        command += ["-map", "0:v?", "-c:v", "copy", "-disposition:v", "attached_pic"]
-    command += ["-map_metadata", "0", "-metadata", f"title={title}", *codec, str(destination)]
-    _run(command, timeout=900)
+        cover = ["-map", "0:v?" if len(sources) == 1 else "1:v?",
+                 "-c:v", "copy", "-disposition:v", "attached_pic"]
+    output = [*cover, "-metadata", f"title={title}", *codec, str(destination)]
+    if len(sources) == 1:
+        command = _ffmpeg("-i", str(sources[0]), "-map", "0:a", "-map_metadata", "0", *output)
+        _run(command, timeout=900)
+    else:
+        # The stems are added up here rather than with ffmpeg's amix filter,
+        # which can leave stretches of an input out of the mix.
+        command = _ffmpeg(*_RAW_INPUT, "-i", str(sources[0]), "-map", "0:a",
+                          "-map_metadata", "1", *output)
+        _encode(command, _summed(sources))
+
+
+def _summed(sources: Sequence[Path], block_bytes: int = 1 << 20) -> Iterable[bytes]:
+    """Decode the files side by side and yield their sample-by-sample sum."""
+    decoders = []
+    try:
+        for source in sources:
+            command = _ffmpeg("-i", str(source), "-map", "0:a", "-f", "f32le", "pipe:1")
+            decoders.append(subprocess.Popen(command, stdout=subprocess.PIPE))
+        while True:
+            blocks = [np.frombuffer(d.stdout.read(block_bytes), np.float32) for d in decoders]
+            if not len(blocks[0]):
+                break
+            yield np.sum(blocks, axis=0, dtype=np.float32).tobytes()
+        if any(d.wait(timeout=60) != 0 for d in decoders):
+            raise RuntimeError("ffmpeg could not read a stem")
+    finally:
+        for decoder in decoders:
+            if decoder.poll() is None:
+                decoder.kill()
+                decoder.wait()
+            decoder.stdout.close()

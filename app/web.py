@@ -121,7 +121,8 @@ class Sessions:
         self._failures: dict[str, list[float]] = {}
 
     def check_password(self, attempt: str) -> bool:
-        return hmac.compare_digest(attempt.encode(), self._password)
+        # JSON can carry lone surrogates, which the default encoder rejects.
+        return hmac.compare_digest(attempt.encode("utf-8", "surrogatepass"), self._password)
 
     def issue(self) -> str:
         expiry = str(int(time.time()) + SESSION_SECONDS)
@@ -364,8 +365,9 @@ def create_app(settings: Settings) -> Guard:
             raise HTTPException(507, "The server is low on disk space. Delete some tracks first.")
 
         uploading += 1
-        job_id, staging = store.create_staging()
+        staging = None
         try:
+            job_id, staging = store.create_staging()
             digest, size = hashlib.sha256(), 0
             stream = request.stream().__aiter__()
             with open(staging / f"input{extension}", "wb") as handle:
@@ -412,7 +414,8 @@ def create_app(settings: Settings) -> Guard:
             return Response(status_code=400)
         finally:
             uploading -= 1
-            shutil.rmtree(staging, ignore_errors=True)  # gone already if committed
+            if staging is not None:
+                shutil.rmtree(staging, ignore_errors=True)  # gone already if committed
 
     @protected
     async def get_job(request: Request):

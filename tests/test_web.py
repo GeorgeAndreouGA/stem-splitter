@@ -205,6 +205,12 @@ def test_guessing_is_slowed_to_a_stop(locked, monkeypatch):
     assert sign_in(locked, "correct horse").status_code == 429
 
 
+def test_odd_password_text_is_refused_cleanly(locked):
+    response = locked.post("/example/api/login", content=b'{"password": "\\ud800"}',
+                           headers=HEADERS)
+    assert response.status_code == 401
+
+
 def test_allowed_hosts(settings, store):
     with TestClient(create_app(replace(settings, allowed_hosts=("music.example.com",)))) as client:
         assert client.get("/api/health", headers={"host": "evil.test"}).status_code == 400

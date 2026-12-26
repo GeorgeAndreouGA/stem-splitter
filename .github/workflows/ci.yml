@@ -37,12 +37,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # This runner has 2 cores; the Pi's default of 3 would not start on it.
       - name: Configure with a password and a subpath
         run: |
           cp .env.example .env
           sed -i -e 's/^APP_PASSWORD=.*/APP_PASSWORD=ci-only-password/' \
                  -e 's#^BASE_PATH=.*#BASE_PATH=/stems#' \
-                 -e 's/^MIN_FREE_MB=.*/MIN_FREE_MB=200/' .env
+                 -e 's/^MIN_FREE_MB=.*/MIN_FREE_MB=200/' \
+                 -e 's/^WORKER_CPUS=.*/WORKER_CPUS=2.0/' .env
           chmod 600 .env
       - run: docker compose build
       - run: docker compose up -d --wait --wait-timeout 180
@@ -50,7 +52,7 @@ jobs:
       - name: Limits and isolation are in force
         run: |
           test "$(docker compose exec -T worker cat /sys/fs/cgroup/memory.max)" = 4294967296
-          test "$(docker compose exec -T worker cat /sys/fs/cgroup/cpu.max)" = "300000 100000"
+          test "$(docker compose exec -T worker cat /sys/fs/cgroup/cpu.max)" = "200000 100000"
           test "$(docker compose exec -T worker cat /sys/fs/cgroup/pids.max)" = 128
           test "$(docker compose exec -T worker ls /sys/class/net)" = lo
           test "$(docker compose exec -T worker id -u)" = 10001

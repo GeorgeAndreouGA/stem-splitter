@@ -149,12 +149,34 @@ def test_non_finite_input_samples_are_removed(client, store, worker, tmp_path):
     assert np.isfinite(samples(store.path(job_id) / "stems" / "other.flac")).all()
 
 
-def test_export_mixes_selected_stems(client, store, worker, tone, tmp_path):
-    job_id = upload(client, tone).json()["job"]["id"]
+def test_export_mixes_selected_stems(client, store, worker, tmp_path):
+    # Long enough for many blocks, so a stem going missing part-way would show.
+    track = make_audio(tmp_path / "long.wav", 25.0).read_bytes()
+    job_id = upload(client, track, "long.wav").json()["job"]["id"]
     worker.run_once()
     stems = store.path(job_id) / "stems"
+    names = ("vocals", "drums", "bass", "other")
     target = tmp_path / "mix.wav"
-    audio.export([stems / "vocals.flac", stems / "drums.flac"], target, "wav", "mix")
-    np.testing.assert_allclose(
-        samples(target),
-        samples(stems / "vocals.flac") + samples(stems / "drums.flac"), atol=1e-5)
+    audio.export([stems / f"{n}.flac" for n in names], target, "wav", "mix")
+    expected = sum(samples(stems / f"{n}.flac") for n in names)
+    assert len(samples(target)) == len(expected)
+    np.testing.assert_allclose(samples(target), expected, atol=1e-5)
+
+
+def test_mixed_download_keeps_tags_and_artwork(client, store, worker, tmp_path):
+    cover = tmp_path / "cover.png"
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=c=red:s=64x64",
+                    "-frames:v", "1", str(cover)], check=True)
+    track = tmp_path / "in.mp3"
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=duration=2", "-i", str(cover),
+         "-map", "0:a", "-map", "1:v", "-c:v", "copy", "-disposition:v", "attached_pic",
+         "-metadata", "artist=DJ Test", "-metadata", "title=Night Drive", str(track)], check=True)
+    job_id = upload(client, track.read_bytes(), "in.mp3").json()["job"]["id"]
+    worker.run_once()
+    stems = store.path(job_id) / "stems"
+    target = tmp_path / "mix.mp3"
+    audio.export([stems / "drums.flac", stems / "bass.flac"], target, "mp3", "Mix title")
+    found = tags(target)
+    assert (found["artist"], found["title"]) == ("DJ Test", "Mix title")
+    assert "video" in found["streams"]
