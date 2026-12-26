@@ -53,6 +53,20 @@ def test_spleeter_stems_add_back_up_to_the_mix(frames):
     np.testing.assert_allclose(sum(out.values()), mix, atol=2e-5)
 
 
+def test_spleeter_survives_a_network_returning_nan():
+    def one_bad_network(stem, magnitude):
+        estimate = magnitude * 0.5
+        if stem == "bass":
+            estimate[:, :, 10:20, 90:130] = np.nan
+            estimate[:, :, 30, 5] = np.inf
+        return estimate.astype(np.float32)
+
+    mix = noise(100_000)
+    out = collect(Spleeter(Path(), run=one_bad_network), mix)
+    assert all(np.isfinite(stem).all() for stem in out.values())
+    np.testing.assert_allclose(sum(out.values()), mix, atol=2e-5)
+
+
 MODELS = Path(os.environ.get("MODELS_DIR", "/models"))
 
 

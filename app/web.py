@@ -13,6 +13,7 @@ import hashlib
 import hmac
 import json
 import logging
+import mimetypes
 import os
 import secrets
 import shutil
@@ -47,6 +48,7 @@ from .jobs import QUALITIES, STEMS, JobGone, JobStore
 log = logging.getLogger("web")
 
 STATIC = Path(__file__).parent / "static"
+mimetypes.add_type("font/woff2", ".woff2")  # not in the slim image's own list
 COOKIE = "stem_session"
 SESSION_SECONDS = 30 * 24 * 3600
 MAX_PARALLEL_UPLOADS = 4
@@ -258,6 +260,7 @@ def create_app(settings: Settings) -> Guard:
         )
         data["can_improve"] = resting and job["quality"] == "quick" and has_input
         data["can_retry"] = job["status"] == "failed" and has_input
+        data["can_cancel"] = not resting and job["quality"] == "quick"
         data["stems"] = [
             {"name": name, "preview": f"{url}/preview/{name}?v={version}",
              "flac_bytes": job.get("sizes", {}).get(name)}
@@ -270,6 +273,7 @@ def create_app(settings: Settings) -> Guard:
 
     def queue_again(job: dict, quality: str) -> dict:
         try:
+            store.clear_cancel(job["id"])
             return store.update(job["id"], status="queued", requested=quality, stage=None,
                                 progress=0.0, eta_seconds=None, attempts=0, error=None,
                                 finished_at=None, queued_at=time.time())
@@ -437,6 +441,20 @@ def create_app(settings: Settings) -> Guard:
         return JSONResponse(public(queue_again(job, "best"), positions()))
 
     @protected
+    async def cancel_improve(request: Request):
+        """Stop an "improve" and keep the quick stems."""
+        job = load(request)
+        if not public(job, {})["can_cancel"]:
+            raise HTTPException(409, "There is nothing to cancel on this track.")
+        try:
+            store.request_cancel(job["id"])
+            if job["status"] == "queued":  # nobody is working on it, so rest it now
+                job = store.keep_quick(job["id"])
+        except JobGone:
+            raise HTTPException(404, "That track isn't here. It may have expired.") from None
+        return JSONResponse(public(job, positions()))
+
+    @protected
     async def retry_job(request: Request):
         job = load(request)
         if not public(job, {})["can_retry"]:
@@ -447,8 +465,11 @@ def create_app(settings: Settings) -> Guard:
 
     @protected
     async def peaks(request: Request):
-        job = with_stems(request)
-        return FileResponse(store.path(job["id"]) / "peaks.json", media_type="application/json")
+        # The track's own waveform is there once decoded; the stems' once split.
+        path = store.path(load(request)["id"]) / "peaks.json"
+        if not path.is_file():
+            raise HTTPException(409, "The waveform isn't ready yet.")
+        return FileResponse(path, media_type="application/json")
 
     @protected
     async def preview(request: Request):
@@ -547,6 +568,7 @@ def create_app(settings: Settings) -> Guard:
         Route(job_url, delete_job, methods=["DELETE"]),
         Route(job_url + "/improve", improve_job, methods=["POST"]),
         Route(job_url + "/retry", retry_job, methods=["POST"]),
+        Route(job_url + "/cancel", cancel_improve, methods=["POST"]),
         Route(job_url + "/peaks", peaks),
         Route(job_url + "/preview/{stem}", preview),
         Route(job_url + "/download", download),

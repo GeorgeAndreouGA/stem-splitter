@@ -4,9 +4,6 @@ A free, self-hosted stem splitter for DJs. Drop in a track and get **vocals,
 drums, bass, the rest** and an **instrumental** as separate files. It runs on a
 Raspberry Pi 5 (8 GB); your music never leaves your machine.
 
-The web page in this version is a temporary test page. The designed interface
-follows once it is approved.
-
 ## What it does
 
 - **Two qualities.** A quick split (Spleeter) to get going, and "Improve" to
@@ -17,6 +14,8 @@ follows once it is approved.
   by one, so they add back up to the track. Names like
   `Artist - Title (Vocals).wav`.
 - **BPM and key** (with Camelot code), estimated from the separated stems.
+- **Listen before you download.** The four stems play together with mute, solo
+  and one-tap Acapella and Instrumental, on a laptop or a phone, light or dark.
 - **A queue that survives restarts**, with progress, time left, retry and
   cancel. The same file uploaded twice is only split once.
 - No accounts, no upload caps beyond the safety limits you set.
@@ -30,7 +29,7 @@ cp .env.example .env && chmod 600 .env    # set APP_PASSWORD
 docker compose up -d --build
 ```
 
-Open <http://127.0.0.1:8080/>. The first build downloads about 250 MB of models.
+Open <http://127.0.0.1:8080/>. The first build downloads about 330 MB of models.
 On a machine with fewer than 3 cores, lower `WORKER_CPUS` in `.env` first.
 
 For the Pi, with rootless Docker and nginx in front:

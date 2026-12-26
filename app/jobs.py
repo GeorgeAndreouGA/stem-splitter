@@ -22,6 +22,7 @@ from pathlib import Path
 STEMS = ("vocals", "drums", "bass", "other", "instrumental")
 QUALITIES = ("quick", "best")
 _JOB_ID = re.compile(r"[0-9a-f]{32}")
+_CANCEL = "cancel-improve"
 
 
 class JobGone(Exception):
@@ -63,6 +64,26 @@ class JobStore:
 
     def exists(self, job_id: str) -> bool:
         return (self.path(job_id) / "job.json").is_file()
+
+    # Stopping an "improve". A running job belongs to the worker, so the web
+    # process leaves a note that the worker reads between pieces of audio.
+
+    def request_cancel(self, job_id: str) -> None:
+        try:
+            (self.path(job_id) / _CANCEL).touch()
+        except FileNotFoundError as exc:
+            raise JobGone(job_id) from exc
+
+    def cancel_requested(self, job_id: str) -> bool:
+        return (self.path(job_id) / _CANCEL).is_file()
+
+    def clear_cancel(self, job_id: str) -> None:
+        (self.path(job_id) / _CANCEL).unlink(missing_ok=True)
+
+    def keep_quick(self, job_id: str) -> dict:
+        """Put a track back to rest with the quick stems it already has."""
+        return self.update(job_id, status="done", requested="quick", stage=None, progress=1.0,
+                           eta_seconds=None, error=None, finished_at=time.time())
 
     # Creation: fill a hidden staging directory, then rename it into place, so
     # the worker never sees a half-uploaded track.

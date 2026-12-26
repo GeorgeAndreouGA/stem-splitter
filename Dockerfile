@@ -12,22 +12,23 @@ RUN python -m venv /opt/venv \
  && /opt/venv/bin/pip uninstall -y pip
 
 # The models are baked into the image, each pinned to a revision and checksum,
-# so the running containers never need to download anything.
+# so the running containers never need to download anything. Use the full
+# precision Spleeter files: the fp16 ones overflow to NaN on some audio.
 FROM ${PYTHON_IMAGE} AS models
 ADD --checksum=sha256:d05c269d0178d2a72ad484b10b11dd370193fc923201c3b27a99f848745db70a \
     https://huggingface.co/StemSplitio/htdemucs-onnx/resolve/d54ed9eb60e258ea82131c6ee14578628816456a/htdemucs_fp16weights.onnx \
     /models/htdemucs.onnx
-ADD --checksum=sha256:13c7cd7a17d63ee8121dcb0f890ae7ff883b4e6235723a1e993fa5775924723e \
-    https://huggingface.co/Best-Practice/spleeter-4stems-onnx/resolve/486643021f18a4d057d282fff1d11b89a30e9887/vocals.wide.fp16.onnx \
+ADD --checksum=sha256:dc1964f146b3e3293c7c14ddb87032467218af3469a5621e9106a8b21032d8ab \
+    https://huggingface.co/Best-Practice/spleeter-4stems-onnx/resolve/486643021f18a4d057d282fff1d11b89a30e9887/vocals.wide.onnx \
     /models/spleeter/vocals.onnx
-ADD --checksum=sha256:6249b765acde30520e9a5c0124aa0ffdae5c8615fa91da59b32653a3a5674764 \
-    https://huggingface.co/Best-Practice/spleeter-4stems-onnx/resolve/486643021f18a4d057d282fff1d11b89a30e9887/drums.wide.fp16.onnx \
+ADD --checksum=sha256:fe76859df85b28f2d0e26c68790957994763db64dc18fd2883550c1a4dab2bac \
+    https://huggingface.co/Best-Practice/spleeter-4stems-onnx/resolve/486643021f18a4d057d282fff1d11b89a30e9887/drums.wide.onnx \
     /models/spleeter/drums.onnx
-ADD --checksum=sha256:fa1c4ed68a97167c79908ee574ecf0bf97d667a9904a629a6103e5a63d8d4740 \
-    https://huggingface.co/Best-Practice/spleeter-4stems-onnx/resolve/486643021f18a4d057d282fff1d11b89a30e9887/bass.wide.fp16.onnx \
+ADD --checksum=sha256:d5f579b8bb9e0b1d1c758e5c903a6cc2850c0b99189b854b83978b370dbe959b \
+    https://huggingface.co/Best-Practice/spleeter-4stems-onnx/resolve/486643021f18a4d057d282fff1d11b89a30e9887/bass.wide.onnx \
     /models/spleeter/bass.onnx
-ADD --checksum=sha256:3dcf5740d23f1c3c7ea925865dc5f08bc823a107b7b6257d39bbb00b4997f6c4 \
-    https://huggingface.co/Best-Practice/spleeter-4stems-onnx/resolve/486643021f18a4d057d282fff1d11b89a30e9887/other.wide.fp16.onnx \
+ADD --checksum=sha256:e097cb54e54989fa530cb290a75897888393aa7f41eab8203e357ce6400dd90e \
+    https://huggingface.co/Best-Practice/spleeter-4stems-onnx/resolve/486643021f18a4d057d282fff1d11b89a30e9887/other.wide.onnx \
     /models/spleeter/other.onnx
 # Downloads arrive readable by root only; open them for reading, nothing more.
 RUN chmod 0755 /models /models/spleeter && chmod 0444 /models/*.onnx /models/spleeter/*.onnx
