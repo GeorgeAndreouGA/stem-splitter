@@ -1,4 +1,5 @@
 import io
+import re
 import zipfile
 from dataclasses import replace
 
@@ -181,6 +182,24 @@ def test_a_proxy_that_strips_the_prefix_also_works(subpath_client):
 
 def test_similar_prefixes_are_not_mistaken_for_the_subpath(subpath_client):
     assert subpath_client.get("/examples/api/health").status_code == 404
+
+
+def test_the_page_and_everything_it_loads_is_served(subpath_client):
+    page = subpath_client.get("/example/").text
+    assert "{{BASE}}" not in page
+    # The Content-Security-Policy allows no inline script or style.
+    assert not re.search(r"<style|\sstyle=|\son[a-z]+=|<script(?![^>]*\ssrc=)", page)
+    names = set(re.findall(r'(?:href|src)="(static/[^"]+)"', page))
+    for script in [n for n in names if n.endswith(".js")]:
+        source = subpath_client.get(f"/example/{script}").text
+        names |= {f"static/{m}" for m in re.findall(r'from "\./([^"]+)"', source)}
+    css = subpath_client.get("/example/static/style.css").text
+    names |= {f"static/{m}" for m in re.findall(r'url\("([^"]+)"\)', css)}
+    assert {"static/app.js", "static/player.js", "static/fonts/archivo-latin.woff2"} <= names
+    for name in names:
+        assert subpath_client.get(f"/example/{name}").status_code == 200, name
+    font = subpath_client.get("/example/static/fonts/archivo-latin.woff2")
+    assert font.headers["content-type"] == "font/woff2"
 
 
 # -- password -----------------------------------------------------------------

@@ -67,7 +67,7 @@ git clone https://github.com/GeorgeAndreouGA/stem-splitter.git
 cd stem-splitter
 cp .env.example .env && chmod 600 .env
 nano .env                                  # set APP_PASSWORD and BASE_PATH
-docker compose up -d --build               # first build downloads about 250 MB of models
+docker compose up -d --build               # first build downloads about 330 MB of models
 ./scripts/check-host.sh
 ```
 

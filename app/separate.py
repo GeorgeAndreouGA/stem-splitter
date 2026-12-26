@@ -154,7 +154,11 @@ class Spleeter:
 
             magnitude = np.zeros((2, 1, per_block, self.BINS), dtype=np.float32)
             magnitude[:, 0, :count] = np.abs(spectrum[..., : self.BINS])
-            energy = [self._run(s, magnitude)[:, 0, :count] ** 2 for s in self.SOURCES]
+            # One bad value would spread to every stem through the shared mask.
+            energy = [
+                np.nan_to_num(self._run(s, magnitude)[:, 0, :count], posinf=0.0, neginf=0.0) ** 2
+                for s in self.SOURCES
+            ]
             denominator = sum(energy) + 1e-10
 
             summed = np.zeros((len(self.SOURCES), 2, span), dtype=np.float32)

@@ -32,6 +32,10 @@ class Shutdown(Exception):
     pass
 
 
+class Cancelled(Exception):
+    """An "improve" was called off; the quick stems stay."""
+
+
 class Worker:
     def __init__(self, settings: Settings, store: JobStore | None = None, engines=None):
         self.settings = settings
@@ -66,6 +70,9 @@ class Worker:
         job_id, quality = job["id"], job["requested"]
         started = time.monotonic()
         try:
+            if self.store.cancel_requested(job_id):
+                self.store.keep_quick(job_id)
+                return
             job = self.store.update(
                 job_id, status="processing", stage="decoding", progress=0.0, eta_seconds=None,
                 error=None, attempts=job["attempts"] + 1,
@@ -91,6 +98,9 @@ class Worker:
                               eta_seconds=None, attempts=job["attempts"] - 1)
         except JobGone:
             log.info("deleted while splitting job=%s", job_id)
+        except Cancelled:
+            self.store.keep_quick(job_id)
+            log.info("improve cancelled job=%s", job_id)
         except audio.AudioError as exc:
             self._fail(job_id, str(exc))
         except MemoryError:
@@ -115,6 +125,8 @@ class Worker:
             raise Shutdown
         if not self.store.exists(job_id):
             raise JobGone(job_id)
+        if self.store.cancel_requested(job_id):
+            raise Cancelled
 
     def _split(self, job: dict, work: Path) -> dict:
         job_id = job["id"]
@@ -122,10 +134,16 @@ class Worker:
         source = directory / job["input"]
 
         info = audio.probe(source)
+        self.store.update(job_id, title=_display_name(info["tags"], job["name"]))
         frames = audio.decode(source, work / "mix.f32", self.settings.max_duration_min * 60)
         mix = audio.open_raw(work / "mix.f32", "r+")
         _sanitise(mix)
         self._checkpoint(job_id)
+
+        # The page draws the track while it is being split. An "improve" run
+        # already has the full set, which must not be replaced by this one.
+        if not (directory / "peaks.json").exists():
+            write_json(directory / "peaks.json", {"input": _waveform(mix, 1.0)})
 
         engine = self.engines.get(job["requested"])
         duration = frames / audio.SAMPLE_RATE
@@ -182,8 +200,7 @@ class Worker:
         job_id = job["id"]
         directory = self.store.path(job_id)
         tags = dict(info["tags"])
-        artist, title = tags.get("artist"), tags.get("title")
-        display = f"{artist} - {title}" if artist and title else Path(job["name"]).stem
+        display = _display_name(tags, job["name"])
         cover = directory / job["input"] if info["cover"] else None
 
         stems_dir, preview_dir = work / "stems", work / "preview"
@@ -228,6 +245,11 @@ class Worker:
             return {"bpm": None, "key": None, "camelot": None}
         name, code = found if found else (None, None)
         return {"bpm": bpm, "key": name, "camelot": code}
+
+
+def _display_name(tags: dict, filename: str) -> str:
+    artist, title = tags.get("artist"), tags.get("title")
+    return f"{artist} - {title}" if artist and title else Path(filename).stem
 
 
 def _sanitise(samples: np.ndarray, block: int = 1 << 18) -> None:
