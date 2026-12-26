@@ -1,0 +1,84 @@
+# Stem Splitter behind the nginx installed on the Pi itself.
+#
+#   sudo cp host_nginx.conf.example /etc/nginx/sites-available/stem-splitter
+#   sudo ln -s ../sites-available/stem-splitter /etc/nginx/sites-enabled/
+#   sudo nginx -t && sudo systemctl reload nginx
+#
+# Change:
+#   domain.com   your domain (also in the certificate paths)
+#   /example     the path to serve under; set the same value as BASE_PATH in .env
+#   8080         PORT in .env
+# Certificates: sudo certbot certonly --nginx -d domain.com
+
+limit_req_zone  $binary_remote_addr zone=stem_requests:10m rate=20r/s;
+limit_req_zone  $binary_remote_addr zone=stem_login:10m    rate=10r/m;
+limit_conn_zone $binary_remote_addr zone=stem_connections:10m;
+
+upstream stem_splitter {
+    server 127.0.0.1:8080;
+    keepalive 8;
+}
+
+server {
+    listen 80;
+    listen [::]:80;
+    server_name domain.com;
+    server_tokens off;
+    return 301 https://$host$request_uri;
+}
+
+server {
+    listen 443 ssl http2;
+    listen [::]:443 ssl http2;
+    server_name domain.com;
+    server_tokens off;
+
+    ssl_certificate     /etc/letsencrypt/live/domain.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/domain.com/privkey.pem;
+    ssl_protocols       TLSv1.2 TLSv1.3;
+    ssl_session_cache   shared:stem_tls:10m;
+    ssl_session_tickets off;
+
+    # The app sends its own Content-Security-Policy and other headers.
+    add_header Strict-Transport-Security "max-age=31536000" always;
+
+    # Used by every location below.
+    proxy_http_version 1.1;
+    proxy_set_header Connection        "";
+    proxy_set_header Host              $host;
+    proxy_set_header X-Real-IP         $remote_addr;
+    proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_connect_timeout    5s;
+    proxy_send_timeout       300s;
+    proxy_read_timeout       300s;   # building a ZIP of long tracks takes a while
+    proxy_request_buffering  off;    # don't write every upload to the SD card twice
+    proxy_max_temp_file_size 0;      # nor every download
+
+    location = /example {
+        return 308 /example/;
+    }
+
+    location /example/ {
+        # Optional second lock in front of the app's own APP_PASSWORD:
+        #   sudo apt install apache2-utils
+        #   sudo htpasswd -c /etc/nginx/stem-splitter.htpasswd dj
+        # auth_basic           "Stem Splitter";
+        # auth_basic_user_file /etc/nginx/stem-splitter.htpasswd;
+
+        client_max_body_size 300m;   # MAX_UPLOAD_MB
+        client_body_timeout  60s;
+        limit_req  zone=stem_requests burst=60 nodelay;
+        limit_conn stem_connections 20;
+
+        # No path after the address: nginx passes /example/... through unchanged
+        # and the app removes the prefix.
+        proxy_pass http://stem_splitter;
+    }
+
+    location = /example/api/login {
+        client_max_body_size 4k;
+        limit_req zone=stem_login burst=5 nodelay;
+        proxy_pass http://stem_splitter;
+    }
+}

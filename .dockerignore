@@ -1,0 +1,6 @@
+# Send only what the image needs, so secrets and data can't end up in it.
+*
+!requirements.txt
+!app/**
+**/__pycache__
+**/*.pyc

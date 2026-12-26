@@ -1,0 +1,21 @@
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+filterwarnings = ["error", "ignore::DeprecationWarning", "ignore::pytest.PytestUnraisableExceptionWarning"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py313"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "S"]
+ignore = [
+    "S603",  # subprocess without shell: arguments are built from constants and validated values
+    "S607",  # ffmpeg is found on PATH
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S101", "S104", "S106"]
+"app/config.py" = ["S104"]  # listening on 0.0.0.0 inside the container; published on 127.0.0.1
+"app/audio.py" = ["S101"]
+"scripts/*" = ["S310", "S311"]  # test data and a user-supplied http address
