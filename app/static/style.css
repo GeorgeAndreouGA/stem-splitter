@@ -1,0 +1,5 @@
+/* Plain on purpose: this page only exists until the approved design is built. */
+body { font-family: system-ui, sans-serif; max-width: 46rem; margin: 2rem auto; padding: 0 1rem; }
+li { margin-bottom: 1.5rem; }
+audio { vertical-align: middle; height: 2rem; }
+a, button { margin-right: 0.5rem; }

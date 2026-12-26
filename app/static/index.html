@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <base href="{{BASE}}">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Stem Splitter (test page)</title>
+  <link rel="stylesheet" href="static/style.css">
+</head>
+<body>
+  <h1>Stem Splitter</h1>
+  <p><strong>Temporary test page.</strong> The real interface is waiting for design approval.</p>
+
+  <form id="login" hidden>
+    <label>Password <input type="password" id="password" autocomplete="current-password" required></label>
+    <button>Sign in</button>
+  </form>
+
+  <main id="app" hidden>
+    <p>
+      <input type="file" id="file" multiple accept=".mp3,.wav,.flac,.aif,.aiff,.m4a,.mp4,.aac,.ogg,.opus,.webm">
+      <label><input type="checkbox" id="best"> Best quality from the start (slow)</label>
+    </p>
+    <ul id="jobs"></ul>
+  </main>
+  <p id="message" role="status"></p>
+
+  <script src="static/app.js" defer></script>
+</body>
+</html>
